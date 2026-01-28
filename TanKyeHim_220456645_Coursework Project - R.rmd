@@ -1,0 +1,609 @@
+---
+title: "ST2195 Programming for Data Science Coursework Project"
+author: "Tan Kye Him"
+date: "2023-01-15"
+output: html_document
+---
+
+Choose any subset of (at least two) consecutive years and any of the supplementary information provided by the Harvard Dataverse to answer the following questions using the principles and tools you have learned in this course:
+
+```{r}
+pacman::p_load(dplyr, readr, tidyr, skimr, ggplot2, igraph, mlr3, mlr3learners, mlr3pipelines, mlr3tuning, xgboost, ranger, e1071, mlr3viz, mlr3oml)
+```
+
+```{r}
+# Reading the relevant data sets
+airports <- read.csv("airports.csv", header = TRUE)
+carriers <- read.csv("carriers.csv", header = TRUE)
+planes <- read.csv("plane-data.csv", header = TRUE)
+
+year_2006 <- read.csv("2006.csv.bz2", header = TRUE)
+year_2007 <- read.csv("2007.csv.bz2", header = TRUE)
+ontime <- rbind(year_2006, year_2007)
+```
+
+```{r}
+# Checking NA values
+colSums(is.na(ontime))
+```
+
+```{r}
+# Explore cancellation data
+cancel <- ontime[c('Cancelled', 'CancellationCode', 'ArrDelay', 'DepDelay')]
+cancel <- subset(cancel, Cancelled == 1)
+colSums(is.na(cancel))
+```
+
+```{r}
+# Remove cancelled flights
+ontime <- subset(ontime, Cancelled == 0)
+
+sum(is.na(ontime$ArrDelay))
+sum(is.na(ontime$DepDelay))
+```
+
+```{r}
+# Explore divertion data
+diverted <- ontime[c('Diverted', 'ArrDelay', 'DepDelay')]
+diverted <- subset(diverted, Diverted == 1)
+colSums(is.na(diverted))
+```
+
+```{r}
+# Remove diverted flights
+ontime <- subset(ontime, Diverted == 0)
+
+sum(is.na(ontime$ArrDelay))
+sum(is.na(ontime$DepDelay))
+```
+
+```{r}
+head(ontime)
+```
+
+### When is the best time of day, day of the week, and time of year to fly to minimize delays?
+
+When is the best time of day to fly to minimize delays?
+
+```{r}
+# Create bins with time of day for ArrTime and DepTime
+time_split <- function(x) {
+  ifelse(x >= 500 & x <= 1200, 'Morning',
+  ifelse(x > 1200 & x <= 1800, 'Afternoon',
+  ifelse(x > 1800 & x <= 2400, 'Evening',
+  ifelse(x > 0 & x <= 500, 'Night', 'Others'))))
+}
+
+ontime$ArrTime_bin <- time_split(ontime$ArrTime)
+ontime$DepTime_bin <- time_split(ontime$DepTime)
+
+# Exploring time and delays
+ontime$TotalDelay <- (ontime$DepDelay + ontime$ArrDelay)
+time_day <- ontime[c('ArrTime', 'CRSArrTime', 'ArrDelay', 'DepTime', 'CRSDepTime', 'DepDelay', 'TotalDelay', 'ArrTime_bin', 'DepTime_bin')]
+time_day <- subset(time_day, ArrTime_bin != 'Others' & DepTime_bin != 'Others')
+
+head(time_day)
+```
+
+```{r}
+# Create a dataframe with average delay duration
+time_mean <- aggregate(cbind(DepDelay, ArrDelay) ~ ArrTime_bin, data = time_day, mean)
+
+# Total average delay duration for each time bin
+time_mean$Total_Avg_Delay <- time_mean$DepDelay + time_mean$ArrDelay
+time_mean <- time_mean[order(time_mean$Total_Avg_Delay),]
+
+time_mean <- time_mean %>%
+  rename('TimeofDay' = 'ArrTime_bin', 'Avg_DepDelay' = 'DepDelay', 'Avg_ArrDelay' = 'ArrDelay')
+time_mean
+```
+
+```{r}
+# Data visualisation of mean delay duration for each time period
+ggplot(time_mean, aes(x = reorder(TimeofDay, Total_Avg_Delay), y = Total_Avg_Delay, fill = TimeofDay)) + 
+  geom_bar(stat = 'identity') +
+  ggtitle('Average Delay Duration for Each Time Period') +
+  xlab('Time of Day') +
+  ylab('Total Average Delay') +
+  theme(legend.position = 'none')
+```
+
+```{r}
+# Total flights/delays and percentage of delays for each time bin
+
+# Total no. of flights by time bin
+arr_flights <- time_day[c('ArrTime_bin')] %>% group_by(ArrTime_bin) %>% 
+  summarise(count = n())
+dep_flights <- time_day[c('DepTime_bin')] %>% group_by(DepTime_bin) %>%
+  summarise(count = n())
+time_flight <- merge(arr_flights, dep_flights, by.x = 'ArrTime_bin', by.y = 'DepTime_bin')
+time_flight$count = time_flight$count.x + time_flight$count.y
+time_flight <- time_flight[-c(2:3)] %>%
+  rename('Time of Day' = 'ArrTime_bin', 'Flights' = 'count')
+
+# Total no .of arrival delay by time bin
+time_arr <- time_day[c('ArrTime_bin', 'ArrDelay')] %>% 
+  subset(ArrDelay > 0) %>%
+  group_by(ArrTime_bin) %>% 
+  summarise('Total Arr. Delay' = n()) %>%
+  rename('Time of Day' = 'ArrTime_bin')
+
+# Total no. of departure delay by time bin
+time_dep <- time_day[c('DepTime_bin', 'DepDelay')] %>%
+  subset(DepDelay > 0) %>%
+  group_by(DepTime_bin) %>%
+  summarise('Total Dep. Delay' = n()) %>%
+  rename('Time of Day' = 'DepTime_bin')
+
+# Merge dataframes
+time_delay <- merge(time_arr, time_dep, by = 'Time of Day')
+time_overall <- merge(time_flight, time_delay, by = 'Time of Day')
+
+time_overall$Delays <- time_overall$'Total Arr. Delay' + time_overall$'Total Dep. Delay'
+time_overall$'Delays (%)' <- (time_overall$Delays/time_overall$Flights)*100
+time_overall <- time_overall[order(time_overall$'Delays (%)'),]
+time_overall
+```
+
+When is the best day of the week to fly to minimize delays?
+
+```{r}
+# Replacing column values in 'DayOfWeek' with names of week
+ontime <- ontime %>%
+  mutate(DayOfWeek = recode(DayOfWeek, '1' = 'Monday', '2' = 'Tuesday', '3' = 'Wednesday', '4' = 'Thursday', '5' = 'Friday', 
+                                       '6' = 'Saturday', '7' = 'Sunday'))
+
+# Create dataframe with average delay duration
+day_mean <- aggregate(cbind(DepDelay, ArrDelay) ~ DayOfWeek, data = ontime, mean)
+
+# Average delay duration for each day
+day_mean$Avg_Delay <- (day_mean$DepDelay + day_mean$ArrDelay)/2
+day_mean <- day_mean[order(day_mean$Avg_Delay),]
+
+# Total average delay duration for each day
+day_mean$Total_Avg_Delay <- day_mean$DepDelay + day_mean$ArrDelay
+
+day_mean <- day_mean %>%
+  rename('Avg_DepDelay' = 'DepDelay', 'Avg_ArrDelay' = 'ArrDelay')
+day_mean
+```
+
+```{r}
+# Data visualisation of mean delay duration for each day
+ggplot(day_mean, aes(x = reorder(DayOfWeek, Total_Avg_Delay), y = Total_Avg_Delay, fill = DayOfWeek)) + 
+  geom_bar(stat = 'identity') +
+  ggtitle('Average Delay Duration for Each Day') +
+  xlab('Day of Week') +
+  ylab('Total Average Delay') +
+  theme(legend.position = 'none')
+```
+
+```{r}
+# Total flights/delays and percentage of delays for each day
+
+# Total no. of flights by day in percentage
+day_flight = ontime[c('DayOfWeek', 'TotalDelay')] %>%
+  group_by(DayOfWeek) %>%
+  summarise(Flights = n())
+
+# Total no. of delays by day
+day_delay <- ontime[c('DayOfWeek', 'ArrDelay', 'DepDelay')] %>% 
+  subset(ArrDelay > 0 | DepDelay > 0) %>%
+  group_by(DayOfWeek) %>% 
+  summarise('Delays' = n())
+day_delay$'Delays (%)' <- (day_delay$Delays/day_flight$Flights)*100
+
+# Merge to get total flights and delays by day
+day_overall <- merge(day_flight, day_delay, by = 'DayOfWeek')
+day_overall <- day_overall[order(day_overall$'Delays (%)'),]
+
+day_overall
+```
+
+When is the best time of the year to fly to minimize delays?
+
+```{r}
+# Replacing column values in 'Month' with names of the month
+ontime <- ontime %>%
+  mutate(Month = recode(Month, '1' = 'January', '2' = 'February', '3' = 'March', '4' = 'April',
+                               '5' = 'May', '6' = 'June', '7' = 'July', '8' = 'August',
+                               '9' = 'September', '10' = 'October', '11' = 'November', 
+                               '12' = 'December'))
+
+# Create dataframe with average delay duration
+month_mean <- aggregate(cbind(DepDelay, ArrDelay) ~ Month, data = ontime, mean)
+
+# Average delay duration for each day
+month_mean$Avg_Delay <- (month_mean$DepDelay + month_mean$ArrDelay)/2
+month_mean <- month_mean[order(month_mean$Avg_Delay),]
+
+# Total average delay duration for each day
+month_mean$Total_Avg_Delay <- month_mean$DepDelay + month_mean$ArrDelay
+
+month_mean <- month_mean %>%
+  rename('Avg_DepDelay' = 'DepDelay', 'Avg_ArrDelay' = 'ArrDelay')
+month_mean
+```
+
+```{r}
+# Data visualisation of mean delay duration for each month
+ggplot(month_mean, aes(x = reorder(Month, Total_Avg_Delay), y = Total_Avg_Delay, fill = Month)) + 
+  geom_bar(stat = 'identity') +
+  ggtitle('Average Delay Duration for Each Month') +
+  xlab('Month') +
+  ylab('Total Average Delay') +
+  theme(legend.position = 'none')
+```
+
+```{r}
+# Total flights/delays and percentage of delays for each month
+
+# Total no. of flights by day in percentage
+month_flight = ontime[c('Month', 'TotalDelay')] %>%
+  group_by(Month) %>%
+  summarise(Flights = n())
+
+# Total no. of delays by day
+month_delay <- ontime[c('Month', 'ArrDelay', 'DepDelay')] %>% 
+  subset(ArrDelay > 0 | DepDelay > 0) %>%
+  group_by(Month) %>% 
+  summarise('Delays' = n())
+month_delay$'Delays (%)' <- (month_delay$Delays/month_flight$Flights)*100
+
+# Merge to get total flights and delays by day
+month_overall <- merge(month_flight, month_delay, by = 'Month')
+month_overall <- month_overall[order(month_overall$'Delays (%)'),]
+
+month_overall
+```
+
+### Do older planes suffer more delays?
+
+```{r}
+# Convert blank cells in planes to NA and drop rows with NA values
+planes[planes == ''] <- NA
+planes <- na.omit(planes)
+planes_year <- planes[c("tailnum", "year")] %>%
+  rename('plane_year' = 'year')
+  
+ontime_planes <- inner_join(ontime, planes_year, by = c('TailNum' = 'tailnum'))
+```
+
+```{r}
+head(ontime_planes)
+```
+
+```{r}
+# Exclude 'None' values
+ontime_planes <- ontime_planes[ontime_planes$plane_year != 'None', ]
+
+# Changing data type of 'plane_year' from character to integer
+ontime_planes$plane_year <- as.numeric(ontime_planes$plane_year)
+class(ontime_planes$plane_year)
+```
+
+```{r}
+# Create bins with plane_year to classify plane condition
+plane_status <- function(x) {
+  ifelse(x < 1987, 'Old',
+  ifelse(x >= 1987, 'New', 'Others'))
+}
+
+ontime_planes$plane_bin <- plane_status(ontime_planes$plane_year)
+
+# Comparing average delay duration based on plane condition
+plane_mean <- aggregate(cbind(ArrDelay, DepDelay, TotalDelay) ~ plane_bin, data = ontime_planes, mean)
+plane_mean <- plane_mean %>% 
+  rename('plane_condition' = 'plane_bin', 'Avg. Arrival Delay' = 'ArrDelay', 'Avg.Departure Delay' = 'DepDelay', 'Total_Avg_Delay' = 'TotalDelay')
+plane_mean
+```
+
+```{r}
+# Data visualisation of mean delay duration for each plane condition
+ggplot(plane_mean, aes(x = reorder(plane_condition, Total_Avg_Delay), y = Total_Avg_Delay, fill = plane_condition)) + 
+  geom_bar(stat = 'identity') +
+  geom_text(aes(label = signif(Total_Avg_Delay, 4)), nudge_y = 1) +
+  ggtitle('Average Delay Duration for Each Plane Condition') +
+  xlab('Plane Condition') +
+  ylab('Total Average Delay') +
+  theme(legend.position = 'none')
+```
+
+```{r}
+# Total no. of flights by plane_bin
+plane_flight = ontime_planes[c('plane_bin', 'TotalDelay')] %>%
+  group_by(plane_bin) %>%
+  summarise(Flights = n())
+
+# Total no. of delays by plane_bin
+plane_delay <- ontime_planes[c('plane_bin', 'ArrDelay', 'DepDelay')] %>% 
+  subset(ArrDelay > 0 | DepDelay > 0) %>%
+  group_by(plane_bin) %>% 
+  summarise('Delays' = n())
+plane_delay$'Delays (%)' <- (plane_delay$Delays/plane_flight$Flights)*100
+
+# Merge to get total flights and delays by plane_bin
+plane_overall <- merge(plane_flight, plane_delay, by = 'plane_bin')
+plane_overall <- plane_overall[order(plane_overall$'Delays (%)'),]
+plane_overall <- plane_overall %>%
+  rename('Plane Condition' = 'plane_bin')
+
+plane_overall
+```
+
+### How does the number of people flying between different locations change over time?
+
+```{r}
+# Convert into quarterly period
+quarter_bin <- function(x) {
+  ifelse(x %in% c('January', 'February', 'March'), 'Q1',
+  ifelse(x %in% c('April', 'May', 'June'), 'Q2',
+  ifelse(x %in% c('July', 'August', 'September'), 'Q3',
+  ifelse(x %in% c('October', 'November', 'December'), 'Q4', 'Others'))))
+}
+
+ontime$Quarter <- quarter_bin(ontime$Month)
+ontime$Quarter <- paste0(ontime$Year, ontime$Quarter)
+```
+
+```{r}
+# Return arrivals at top 10 destinations in 2 years
+destinations <- ontime[c('Origin', 'Dest')] %>%
+  group_by(Origin, Dest) %>%
+  summarise(Flights = n(), .groups = 'drop') %>%
+  top_n(10) %>%
+  arrange(desc(Flights))
+destinations
+```
+
+```{r}
+# Tabulate the number of flights flying from OGG to HNL in 2 years
+OGG_HNL <- ontime %>%
+  filter(Origin == 'OGG' & Dest == 'HNL') %>%
+  group_by(Quarter) %>%
+  count(Quarter, name = 'count')
+
+# Tabulate the number of flights flying from LAX to LAS in 2 years
+LAX_LAS <- ontime %>%
+  filter(Origin == 'LAX' & Dest == 'LAS') %>%
+  group_by(Quarter) %>%
+  count(Quarter, name = 'count')
+
+# Tabulate the number of flights flying from LAX to SAN in 2 years
+LAX_SAN <- ontime %>%
+  filter(Origin == 'LAX' & Dest == 'SAN') %>%
+  group_by(Quarter) %>%
+  count(Quarter, name = 'count')
+
+# Tabulate the number of flights flying from HNL to LIH in 2 years
+HNL_LIH <- ontime %>%
+  filter(Origin == 'HNL' & Dest == 'LIH') %>%
+  group_by(Quarter) %>%
+  count(Quarter, name = 'count')
+
+# Tabulate the number of flights flying from LAS to PHX in 2 years
+LAS_PHX <- ontime %>%
+  filter(Origin == 'LAS' & Dest == 'PHX') %>%
+  group_by(Quarter) %>%
+  count(Quarter, name = 'count')
+
+# Add common key for all data frames
+OGG_HNL$Routes <- 'OGG to HNL'
+LAX_LAS$Routes <- 'LAX to LAS'
+LAX_SAN$Routes <- 'LAX to SAN'
+HNL_LIH$Routes <- 'HNL to LIH'
+LAS_PHX$Routes <- 'LAS to PHX'
+
+# Merge all data frames into one data frame
+routes_df <- rbind(OGG_HNL, LAX_LAS, LAX_SAN, HNL_LIH, LAS_PHX)
+
+# Create line plots to show the different routes of flight flying between different locations over time
+ggplot(routes_df, aes(x = Quarter, y = count, group = Routes, color = Routes)) +
+  geom_line() +
+  geom_point() +
+  theme(plot.title = element_text(size = 12)) +
+  labs(x = 'Quarter', y = 'Number of flights', title = 'Number of people flying between different locations over time')
+```
+
+### Can you detect cascading failures as delays in one airport create delays in others?
+
+```{r}
+# Return the top 10 origin airports with the highest average departure delay duration
+origin_delays <- ontime %>%
+  group_by(Origin) %>%
+  filter(DepDelay > 0) %>%
+  summarise(origin_dep_mean = floor(mean(DepDelay, na.rm = T)), top_origin = n()) %>%
+  slice_max(top_origin, n = 10) %>%
+  arrange(desc(top_origin))
+origin_delays
+
+origin_delays %>%
+  ggplot(aes(x = reorder(Origin, origin_dep_mean), y = origin_dep_mean, fill = Origin)) +
+  geom_col() +
+  theme(plot.title = element_text(size = 12), legend.position = 'none') +
+  labs(x = 'Origin', y = 'Mean Departure Delay (minutes)', title = 'Top 10 origin airport with the highest departure delay duration')
+```
+
+```{r}
+# Return the top 10 destination airports with the highest average arrival delay duration
+dest_delays <- ontime %>%
+  group_by(Dest) %>%
+  filter(ArrDelay > 0) %>%
+  summarise(dest_arr_mean = floor(mean(ArrDelay, na.rm = T)), top_dest = n()) %>%
+  slice_max(top_dest, n = 10) %>%
+  arrange(desc(top_dest))
+
+dest_delays %>%
+  ggplot(aes(x = reorder(Dest, dest_arr_mean), y = dest_arr_mean, fill = Dest)) +
+  geom_col() +
+  theme(plot.title = element_text(size = 12), legend.position = 'none') +
+  labs(x = 'Destination', y = 'Mean Arrival Delay (minutes)', title = 'Top 10 destination airports with the highest arrival delay duration')
+```
+
+```{r}
+# Return arrivals at top 10 airport routes with the most delayed flights
+delay_airport <- ontime[c('Origin', 'Dest', 'DepDelay')] %>%
+  group_by(Origin, Dest) %>%
+  filter(DepDelay > 0) %>%
+  summarise(Flights = n(), .groups = 'drop') %>%
+  top_n(10) %>%
+  arrange(desc(Flights))
+delay_airport
+```
+
+```{r}
+#
+ontime_airport <- ontime %>%
+  filter(Year == '2007' & Origin == 'LAS' & Dest == 'LAX')
+
+# Define function for flight status
+flight_status <- function(x) {
+    ifelse(x['ArrDelay'] <= 0, 'Early', 'Delayed')
+}
+
+# Filter out necessary columns and create new column for flight status
+ontime_airport <- subset(ontime_airport, select = c('DepDelay', 'ArrDelay'))
+ontime_airport$ArrStatus <- apply(ontime_airport, 1, flight_status)
+
+ontime_airport <- ontime_airport[ontime_airport$ArrStatus == 'Delayed',]
+
+#Plot delays between LA and JFK airports in 2007Q1
+ggplot(ontime_airport, aes(x = DepDelay, y = ArrDelay)) +
+  geom_point() +
+  stat_smooth(method = 'lm') +
+  ggtitle('Flight delays between LAS and LAX airports in 2007') +
+  xlab('Delays in Departure (Minutes)') +
+  ylab('Delays in Arrival (Minutes)')
+```
+
+### Use the available variables to construct a model that predicts delays.
+
+```{r}
+# Create machine learning data frame
+ml_df <- ontime_planes %>%
+  drop_na() %>%
+  slice_sample(n = 100000) %>%
+  select(c(Month, DayofMonth, DayOfWeek, DepTime, DepDelay, Origin, Dest, Distance, ArrDelay, plane_year)) %>%
+  mutate(Delayed = case_when(ArrDelay <= 0 ~ 'On Time', ArrDelay > 0 ~ 'Delayed')) %>%
+  as.data.frame()
+
+# Convert Delayed variables into binary data type where 1 = Delayed, 0 = On Time
+ml_df$Delayed <- ifelse(ml_df$Delayed == 'Delayed', 1, 0)
+
+# Convert data type int to factor
+ml_df$Delayed <- factor(ml_df$Delayed)
+ml_df$Month <- factor(ml_df$Month) 
+ml_df$DayOfWeek <- factor(ml_df$DayOfWeek)
+ml_df$DayofMonth <- factor(ml_df$DayofMonth)
+
+# Split training and test sets
+n <- nrow(ml_df)
+
+set.seed(100)
+train_set <- sample(n, round(0.8*n))
+test_set <- setdiff(1:n, train_set)
+```
+
+```{r}
+# Preparing variables for classification models
+
+# Set up the task
+task <- TaskClassif$new('flight_delays', backend = ml_df, target = 'Delayed')
+task <- task$select(c('DepTime','DepDelay','Distance','plane_year', 'Month','DayOfWeek','DayofMonth'))
+task
+
+# Set up classification measure
+msr()
+measure <- msr("classif.ce")
+
+# Factor Encoder
+fencoder <- po('encode', method = 'treatment', affect_columns = selector_type('factor'))
+
+# Tuning the hyper parameters
+tuner <- tnr('grid_search')
+terminator <- trm('evals', n_evals = 20)
+```
+
+```{r}
+# Logistic Regression
+learner_lr <- lrn('classif.log_reg')
+
+gc_lr <- po('imputemean', affect_columns = selector_type('numeric')) %>>%
+  po('imputemode', affect_columns = selector_type(c('factor', 'ordered'))) %>>%
+  po(learner_lr)
+
+glrn_lr <- GraphLearner$new(gc_lr)
+
+glrn_lr$train(task, row_ids = train_set)
+glrn_lr$predict(task, row_ids = test_set)$score()
+```
+
+```{r}
+# Gradient Boosting
+set.seed(10)
+
+learner_gb <- lrn('classif.xgboost')
+
+gc_gb <- po('imputemean', affect_columns = selector_type('numeric')) %>>%
+  po('imputemode', affect_columns = selector_type(c('factor', 'ordered'))) %>>%
+  fencoder %>>%
+  po(learner_gb)
+
+glrn_gb <- GraphLearner$new(gc_gb)
+
+glrn_gb$train(task, row_ids = train_set)
+glrn_gb$predict(task, row_ids = test_set)$score()
+```
+
+```{r}
+# Random Forest
+set.seed(10)
+
+learner_rf <- lrn('classif.ranger')
+learner_rf$param_set$values <- list(min.node.size = 4)
+
+gc_rf <- po('imputemean', affect_columns = selector_type('numeric')) %>>%
+  po('imputemode', affect_columns = selector_type(c('factor', 'ordered'))) %>>%
+  po(learner_rf)
+
+glrn_rf <- GraphLearner$new(gc_rf)
+
+tune_ntrees <- ParamSet$new(list(
+  ParamInt$new('classif.ranger.num.trees', lower = 50, upper = 600)
+))
+
+at_rf <- AutoTuner$new(
+  learner = glrn_rf,
+  resampling = rsmp('cv', folds = 3),
+  measure = measure,
+  search_space = tune_ntrees,
+  terminator = terminator,
+  tuner = tuner
+)
+
+at_rf$train(task, row_ids = train_set)
+at_rf$predict(task, row_ids = test_set)$score()
+```
+
+```{r}
+# Benchmarking - comparing results
+set.seed(1)
+
+#List of learners
+lrn_list <- list(
+  glrn_lr,
+  glrn_gb,
+  at_rf
+)
+
+# Set the benchmark design and run the comparisons
+bm_design <- benchmark_grid(task = task, resamplings = rsmp('cv', folds = 3), learners = lrn_list)
+bmr <- benchmark(bm_design, store_models = T)
+
+# Visualise comparisons with boxplots
+autoplot(bmr) + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Print overall measure for each classification model
+bmr$aggregate(measure)
+```
+
